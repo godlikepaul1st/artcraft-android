@@ -4382,7 +4382,7 @@ pub static EGUI_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex:
             *g = Some(ctx.clone());
         }
 """
-elif app in ("cadcraft", "deckcraft", "designcraft", "lightcraft", "soundcraft") or (app == "wordcraft" and bool(re.search(r"pub (?:use .*::|struct )ControlRequest\b", ui_text))):
+elif app in ("cadcraft", "deckcraft", "designcraft", "effectcraft", "lightcraft", "soundcraft") or (app == "wordcraft" and bool(re.search(r"pub (?:use .*::|struct )ControlRequest\b", ui_text))):
     control_tx_def = f"""pub static CONTROL_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<{ui_ident}::ControlRequest>>> = std::sync::Mutex::new(None);
 pub static EGUI_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex::new(None);
 
@@ -6806,6 +6806,74 @@ let make: MakeServer = Arc::new(move || {
 });
 """,
         "effectcraft": """
+fn effectcraft_live_bridge_addr() -> Option<String> {
+    static BRIDGE_ADDR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BRIDGE_ADDR.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = listener.local_addr().ok()?.to_string();
+        log::info!("EffectCraft live UI control bridge listening on {addr}");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = stream.set_nodelay(true);
+                    let Ok(reader_stream) = stream.try_clone() else { return; };
+                    let mut reader = BufReader::new(reader_stream);
+                    let mut writer = stream;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let req_val: serde_json::Value = match serde_json::from_str(trimmed) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = writeln!(writer, "{}", serde_json::json!({"ok": false, "error": format!("bad json: {e}")}));
+                                let _ = writer.flush();
+                                continue;
+                            }
+                        };
+                        let id = req_val.get("id").cloned();
+                        let method = req_val.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let params = req_val.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let tx_opt = crate::CONTROL_TX.lock().ok().and_then(|g| g.clone());
+                        let mut reply = if let Some(tx) = tx_opt {
+                            let (req, rrx) = effectcraft_ui_egui::ControlRequest::new(method, params);
+                            let abandoned = req.abandoned.clone();
+                            if tx.send(req).is_err() {
+                                serde_json::json!({"ok": false, "error": "EffectCraft UI channel closed"})
+                            } else {
+                                if let Ok(g) = crate::EGUI_CTX.lock() {
+                                    if let Some(ctx) = g.as_ref() {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                rrx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+                                    abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    serde_json::json!({"ok": false, "error": "timeout"})
+                                })
+                            }
+                        } else {
+                            serde_json::json!({"ok": false, "error": "EffectCraft UI not initialized"})
+                        };
+                        if let (Some(id_val), Some(obj)) = (id, reply.as_object_mut()) {
+                            obj.entry("id".to_string()).or_insert(id_val);
+                        }
+                        if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Some(addr)
+    }).clone()
+}
 struct SuiteMcpServer(effectcraft_automation::McpServer);
 unsafe impl Send for SuiteMcpServer {}
 impl McpServer for SuiteMcpServer {
@@ -6814,8 +6882,21 @@ impl McpServer for SuiteMcpServer {
     }
 }
 let make: MakeServer = Arc::new(move || {
-    let session = effectcraft_engine::Session::new();
-    let backend = effectcraft_automation::Backend::headless(session);
+    let backend = if let Some(addr) = effectcraft_live_bridge_addr() {
+        match effectcraft_automation::Backend::bridge(&addr, effectcraft_automation::SignIn::None) {
+            Ok(b) => {
+                log::info!("EffectCraft MCP attached to live UI bridge at {addr}");
+                b
+            }
+            Err(e) => {
+                log::warn!("EffectCraft live bridge failed ({e}); falling back to headless host session");
+                effectcraft_automation::Backend::headless(effectcraft_host::session())
+            }
+        }
+    } else {
+        log::warn!("EffectCraft live bridge unavailable; falling back to headless host session");
+        effectcraft_automation::Backend::headless(effectcraft_host::session())
+    };
     Box::new(SuiteMcpServer(effectcraft_automation::McpServer::new(backend)))
 });
 """,
@@ -6964,6 +7045,8 @@ let make: MakeServer = Arc::new(move || {
             "    }\n",
             "",
         )
+    if app == "effectcraft":
+        mcp_code = mcp_code.replace("27880", "7985")
     (staging_dir / "src" / "mcp_http.rs").write_text(mcp_code)
     # The custom IME bridge is removed to allow egui native IME. Do not copy ime_bridge.rs
 
